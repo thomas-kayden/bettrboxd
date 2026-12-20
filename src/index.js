@@ -32295,7 +32295,7 @@ function mapUser(row) {
   return {
     id: row.user_id ?? row.id,
     username: row.username,
-     displayName: row.username,
+    displayName: row.display_name || row.username,
     avatar: row.avatar || "",
     theme: row.theme || "light",
     isFollowing: Boolean(row.is_following),
@@ -32358,6 +32358,34 @@ async function getUser(db, userId, viewerId = userId) {
   `).bind(viewerId, userId).first());
 }
 __name(getUser, "getUser");
+async function getProfileStats(db, userId) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const yearStart = `${new Date().getUTCFullYear()}-01-01T00:00:00.000Z`;
+  const row = await db.prepare(`
+    SELECT
+      (SELECT COUNT(DISTINCT r.movie_id) FROM reviews r WHERE r.user_id = ? AND r.watched_at <= ?) AS films_watched,
+      (SELECT COUNT(DISTINCT r.movie_id) FROM reviews r WHERE r.user_id = ? AND r.watched_at >= ? AND r.watched_at <= ?) AS films_this_year,
+      (SELECT COUNT(*) FROM follows f WHERE f.follower_id = ? AND f.source = 'native') AS following,
+      (SELECT COUNT(*) FROM follows f WHERE f.followed_id = ? AND f.source = 'native') AS followers
+  `).bind(userId, now, userId, yearStart, now, userId, userId).first();
+  return {
+    filmsWatched: Number(row?.films_watched || 0),
+    filmsThisYear: Number(row?.films_this_year || 0),
+    following: Number(row?.following || 0),
+    followers: Number(row?.followers || 0)
+  };
+}
+__name(getProfileStats, "getProfileStats");
+async function listFavoriteFilms(db, userId) {
+  const result = await db.prepare(`
+    SELECT f.slot, m.*
+    FROM profile_favorite_films f JOIN movies m ON m.id = f.movie_id
+    WHERE f.user_id = ?
+    ORDER BY f.slot
+  `).bind(userId).all();
+  return result.results.map((row) => ({ slot: Number(row.slot), movie: mapMovie(row) }));
+}
+__name(listFavoriteFilms, "listFavoriteFilms");
 async function listFriends(db, userId, limit = 50) {
   const result = await db.prepare(`
     SELECT u.*, 1 AS is_following
@@ -32410,6 +32438,23 @@ async function listFriendActivity(db, userId, limit) {
   return result.results.map((row) => mapReview({ ...row, is_following: 1 }));
 }
 __name(listFriendActivity, "listFriendActivity");
+async function listFriendReviewsForMovie(db, userId, movieId, limit = 50) {
+  const result = await db.prepare(`${REVIEW_SELECT}
+    JOIN follows f ON f.followed_id = r.user_id
+    WHERE f.follower_id = ? AND f.source = 'native' AND r.movie_id = ?
+      AND (EXISTS(SELECT 1 FROM native_credentials c WHERE c.user_id = u.id)
+        OR EXISTS(SELECT 1 FROM access_identities i WHERE i.user_id = u.id))
+      AND NOT EXISTS (
+        SELECT 1 FROM reviews newer
+        WHERE newer.user_id = r.user_id AND newer.movie_id = r.movie_id
+          AND (newer.watched_at > r.watched_at
+            OR (newer.watched_at = r.watched_at AND newer.created_at > r.created_at))
+      )
+    ORDER BY r.watched_at DESC, r.created_at DESC LIMIT ?
+  `).bind(userId, userId, movieId, limit).all();
+  return result.results.map((row) => mapReview({ ...row, is_following: 1 }));
+}
+__name(listFriendReviewsForMovie, "listFriendReviewsForMovie");
 async function setTheme(db, userId, theme) {
   await db.prepare("UPDATE users SET theme = ?, updated_at = ? WHERE id = ?").bind(theme, (/* @__PURE__ */ new Date()).toISOString(), userId).run();
   return getUser(db, userId);
@@ -32432,6 +32477,33 @@ async function setProfile(db, userId, profile) {
   return getUser(db, userId);
 }
 __name(setProfile, "setProfile");
+async function setFavoriteFilm(db, userId, slot, movieId) {
+  if (!Number.isInteger(slot) || slot < 0 || slot > 3) throw new Error("Favorite slot must be between 0 and 3");
+  const duplicate = await db.prepare(`
+    SELECT 1 FROM profile_favorite_films
+    WHERE user_id = ? AND movie_id = ? AND slot <> ? LIMIT 1
+  `).bind(userId, movieId, slot).first();
+  if (duplicate) throw new Error("That film is already in your favorites");
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  await db.prepare(`
+    INSERT INTO profile_favorite_films (user_id, slot, movie_id, created_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(user_id, slot) DO UPDATE SET movie_id = excluded.movie_id, created_at = excluded.created_at
+  `).bind(userId, slot, movieId, now).run();
+  const row = await db.prepare(`
+    SELECT f.slot, m.*
+    FROM profile_favorite_films f JOIN movies m ON m.id = f.movie_id
+    WHERE f.user_id = ? AND f.slot = ?
+  `).bind(userId, slot).first();
+  return row ? { slot: Number(row.slot), movie: mapMovie(row) } : null;
+}
+__name(setFavoriteFilm, "setFavoriteFilm");
+async function removeFavoriteFilm(db, userId, slot) {
+  if (!Number.isInteger(slot) || slot < 0 || slot > 3) throw new Error("Favorite slot must be between 0 and 3");
+  const result = await db.prepare("DELETE FROM profile_favorite_films WHERE user_id = ? AND slot = ?").bind(userId, slot).run();
+  return Boolean(result.meta.changes);
+}
+__name(removeFavoriteFilm, "removeFavoriteFilm");
 async function followUser(db, followerId, followedId) {
   await db.prepare(`
     INSERT INTO follows (follower_id, followed_id, source, created_at) VALUES (?, ?, 'native', ?)
@@ -32445,10 +32517,10 @@ async function unfollowUser(db, followerId, followedId) {
   return getUser(db, followedId, followerId);
 }
 __name(unfollowUser, "unfollowUser");
-async function listReviews(db, userId, limit) {
+async function listReviews(db, userId, limit, viewerId = userId) {
   const query = `${REVIEW_SELECT} WHERE r.user_id = ? ORDER BY r.watched_at DESC, r.created_at DESC${limit == null ? "" : " LIMIT ?"}`;
   const statement = db.prepare(query);
-  const result = await (limit == null ? statement.bind(userId, userId) : statement.bind(userId, userId, limit)).all();
+  const result = await (limit == null ? statement.bind(viewerId, userId) : statement.bind(viewerId, userId, limit)).all();
   return result.results.map(mapReview);
 }
 __name(listReviews, "listReviews");
@@ -32859,9 +32931,57 @@ function extractXmlTag(xml, tag) {
 }
 __name(extractXmlTag, "extractXmlTag");
 function decodeXmlEntities(value) {
-  return value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  return String(value || "").replace(/&(#x[\da-f]+|#\d+|lt|gt|quot|apos|nbsp|amp);/gi, (entity, code) => {
+    if (code[0] === "#") {
+      const point = code[1].toLowerCase() === "x" ? Number.parseInt(code.slice(2), 16) : Number.parseInt(code.slice(1), 10);
+      return Number.isInteger(point) && point >= 0 && point <= 0x10ffff ? String.fromCodePoint(point) : entity;
+    }
+    return {
+      lt: "<",
+      gt: ">",
+      quot: '"',
+      apos: "'",
+      nbsp: " ",
+      amp: "&"
+    }[code.toLowerCase()] || entity;
+  });
 }
 __name(decodeXmlEntities, "decodeXmlEntities");
+function normalizeLetterboxdReviewText(value) {
+  let review = String(value || "").replace(/^<!\[CDATA\[|\]\]>$/g, "");
+  for (let pass = 0; pass < 2; pass++) {
+    review = decodeXmlEntities(review);
+  }
+  review = review
+    .replace(/<br\b[^>]*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|blockquote|section|h[1-6])\s*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\r\n?/g, "\n");
+  const lines = review
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trim());
+  const normalized = [];
+  for (const line of lines) {
+    if (!line) {
+      if (normalized.length && normalized[normalized.length - 1] !== "") normalized.push("");
+      continue;
+    }
+    const separators = line.match(/[ \t]+[-–—][ \t]+/g) || [];
+    const startsWithRating = /^\d+(?:\.\d+)?(?:\/10)?[ \t]+[-–—][ \t]+/.test(line);
+    const startsWithBullet = /^[-–—][ \t]+\S/.test(line);
+    if (separators.length >= 2 || separators.length === 1 && (startsWithRating || startsWithBullet)) {
+      const parts = line.split(/[ \t]+[-–—][ \t]+/).map((part) => part.trim()).filter(Boolean);
+      if (parts.length > 1) {
+        normalized.push(parts[0]);
+        normalized.push(...parts.slice(1).map((part) => `- ${part.replace(/^[-–—][ \t]*/, "")}`));
+        continue;
+      }
+    }
+    normalized.push(line);
+  }
+  return normalized.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+__name(normalizeLetterboxdReviewText, "normalizeLetterboxdReviewText");
 function parseLetterboxdRssFeed(xml) {
   const entries = [];
   const blocks = String(xml || "").split(/<item[^>]*>/i).slice(1);
@@ -32875,7 +32995,7 @@ function parseLetterboxdRssFeed(xml) {
     const filmYear = decodeXmlEntities(extractXmlTag(block2, "letterboxd:filmYear")).trim();
     const watchedDate = decodeXmlEntities(extractXmlTag(block2, "letterboxd:watchedDate")).trim();
     const ratingRaw = decodeXmlEntities(extractXmlTag(block2, "letterboxd:memberRating")).trim();
-    let review = decodeXmlEntities(extractXmlTag(block2, "description").replace(/^<!\[CDATA\[|\]\]>$/g, "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ")).trim();
+    let review = normalizeLetterboxdReviewText(extractXmlTag(block2, "description"));
     const spoilers = /^This review may contain spoilers\.?\s*/i.test(review) ? 1 : 0;
     review = review.replace(/^This review may contain spoilers\.?\s*/i, "").trim();
     const rating = ratingRaw ? Number(ratingRaw) : NaN;
@@ -33048,7 +33168,7 @@ async function mergeExportImport(db, userId, jobId) {
         skipped++;
         continue;
       }
-      const review = (record.record_text || "").trim().slice(0, 2e4);
+      const review = normalizeLetterboxdReviewText(record.record_text).slice(0, 2e4);
       const rating = record.rating != null ? Math.round(Number(record.rating) * 2) / 2 : null;
       const isReviewEntry = record.category === "reviews" || record.category === "ratings";
       if (!(rating != null && rating >= 0.5 && rating <= 5) && !(isReviewEntry && review)) {
@@ -33374,10 +33494,12 @@ var yogaCache = /* @__PURE__ */ new Map();
 var typeDefs = (
   /* GraphQL */
   `
-  type User { id: ID!, username: String!, displayName: String!, avatar: String!, theme: String!, isFollowing: Boolean!, letterboxdUsername: String!, lastImportAt: String, lastImportError: String }
+  type User { id: ID!, username: String!, displayName: String!, avatar: String!, theme: String!, isFollowing: Boolean!, letterboxdUsername: String!, lastImportAt: String, lastImportError: String, profileStats: ProfileStats!, favoriteFilms: [FavoriteFilm!]!, reviews(limit: Int = 200): [Review!]! }
   type Movie { id: ID!, title: String!, year: Int, director: String!, poster: String!, tmdbId: Int, mediaType: String! }
   type MovieSearchPage { items: [Movie!]!, page: Int!, totalPages: Int!, totalResults: Int! }
   type WatchlistItem { movie: Movie!, addedAt: String! }
+  type FavoriteFilm { slot: Int!, movie: Movie! }
+  type ProfileStats { filmsWatched: Int!, filmsThisYear: Int!, following: Int!, followers: Int! }
   type Review {
     id: ID!
     user: User!
@@ -33453,12 +33575,16 @@ var typeDefs = (
   input UpdateProfileInput { displayName: String!, username: String! }
   type Query {
     me: User
+    user(username: String!): User
+    profileStats: ProfileStats!
+    favoriteFilms: [FavoriteFilm!]!
     review(id: ID!): Review
     reviews(limit: Int = 200): [Review!]!
     friends: [User!]!
     followers: [User!]!
     searchUsers(query: String!, limit: Int = 10): [User!]!
     friendActivity(limit: Int = 20): [Review!]!
+    movieFriendReviews(movieId: ID!): [Review!]!
     comments(reviewId: ID!): [Comment!]!
     searchMovies(query: String!, page: Int = 1, limit: Int = 20): MovieSearchPage!
     trendingMovies(limit: Int = 8): [Movie!]!
@@ -33475,6 +33601,8 @@ var typeDefs = (
     deleteComment(id: ID!): Boolean!
     addToWatchlist(input: WatchlistMovieInput!): WatchlistItem!
     removeFromWatchlist(movieId: ID!): Boolean!
+    setFavoriteFilm(slot: Int!, input: WatchlistMovieInput!): FavoriteFilm!
+    removeFavoriteFilm(slot: Int!): Boolean!
     updateAvatar(avatar: String!): User!
     updateProfile(input: UpdateProfileInput!): User!
     updateTheme(theme: String!): User!
@@ -33545,6 +33673,16 @@ __name(createReview, "createReview");
 var resolvers = {
   Query: {
     me: /* @__PURE__ */ __name((_, __, context) => mapUser(context.currentUser), "me"),
+    user: /* @__PURE__ */ __name(async (_, { username }, context) => {
+      const viewer = requireUser(context);
+      const clean = String(username || "").trim().replace(/^@/, "");
+      if (clean.length < 2) return null;
+      const row = await context.env.DB.prepare("SELECT id FROM users WHERE username = ? COLLATE NOCASE LIMIT 1").bind(clean).first();
+      if (!row) return null;
+      return getUser(context.env.DB, row.id, viewer.id);
+    }, "user"),
+    profileStats: /* @__PURE__ */ __name((_, __, context) => getProfileStats(context.env.DB, requireUser(context).id), "profileStats"),
+    favoriteFilms: /* @__PURE__ */ __name((_, __, context) => listFavoriteFilms(context.env.DB, requireUser(context).id), "favoriteFilms"),
     review: /* @__PURE__ */ __name((_, { id }, context) => getReview(context.env.DB, id, context.currentUser?.id), "review"),
     reviews: /* @__PURE__ */ __name((_, { limit }, context) => {
       const user = requireUser(context);
@@ -33559,6 +33697,11 @@ var resolvers = {
       return searchUsers(context.env.DB, user.id, clean, boundedLimit(limit, 20));
     }, "searchUsers"),
     friendActivity: /* @__PURE__ */ __name((_, { limit }, context) => listFriendActivity(context.env.DB, requireUser(context).id, boundedLimit(limit)), "friendActivity"),
+    movieFriendReviews: /* @__PURE__ */ __name((_, { movieId }, context) => {
+      const user = requireUser(context);
+      validateId(movieId, "movie");
+      return listFriendReviewsForMovie(context.env.DB, user.id, movieId, 50);
+    }, "movieFriendReviews"),
     comments: /* @__PURE__ */ __name(async (_, { reviewId }, context) => {
       requireUser(context);
       validateId(reviewId, "review");
@@ -33579,6 +33722,14 @@ var resolvers = {
     }, "watchlist"),
     exportImportStatus: /* @__PURE__ */ __name((_, __, context) => getImportStatus(context.env.DB, requireUser(context).id), "exportImportStatus"),
     library: /* @__PURE__ */ __name((_, args, context) => listLibrary(context.env.DB, requireUser(context).id, args), "library")
+  },
+  User: {
+    profileStats: /* @__PURE__ */ __name((user, _, context) => getProfileStats(context.env.DB, user.id), "profileStats"),
+    favoriteFilms: /* @__PURE__ */ __name((user, _, context) => listFavoriteFilms(context.env.DB, user.id), "favoriteFilms"),
+    reviews: /* @__PURE__ */ __name((user, { limit }, context) => {
+      const viewer = requireUser(context);
+      return listReviews(context.env.DB, user.id, boundedLimit(limit, 200), viewer.id);
+    }, "reviews")
   },
   Mutation: {
     createReview: /* @__PURE__ */ __name((_, { input }, context) => createReview(context.env, requireUser(context), input), "createReview"),
@@ -33623,6 +33774,16 @@ var resolvers = {
       if (!await removeWatchlistItem(context.env.DB, user.id, movieId)) throw new Error("Watchlist item not found");
       return true;
     }, "removeFromWatchlist"),
+    setFavoriteFilm: /* @__PURE__ */ __name(async (_, { slot, input }, context) => {
+      const user = requireUser(context);
+      if (!Number.isInteger(slot) || slot < 0 || slot > 3) throw new Error("Favorite slot must be between 0 and 3");
+      const movie = await resolveMovie(context.env, input);
+      return setFavoriteFilm(context.env.DB, user.id, slot, movie.id);
+    }, "setFavoriteFilm"),
+    removeFavoriteFilm: /* @__PURE__ */ __name((_, { slot }, context) => {
+      const user = requireUser(context);
+      return removeFavoriteFilm(context.env.DB, user.id, slot);
+    }, "removeFavoriteFilm"),
     updateTheme: /* @__PURE__ */ __name((_, { theme }, context) => {
       const user = requireUser(context);
       if (!["dark", "light"].includes(theme)) throw new Error("Theme must be dark or light");
