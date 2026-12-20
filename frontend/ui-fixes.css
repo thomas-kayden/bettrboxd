@@ -1031,8 +1031,33 @@ body:has(.review-overlay) {
 
 /* Keep review edit controls and rating outlines legible in dark mode. */
 [data-theme="dark"] .review-dialog .edit-review-editor-shell .review-editor-toolbar {
-  background: #182229;
+  background: transparent;
   border-top-color: #2f3d45;
+}
+
+[data-theme="light"] .review-dialog .edit-review-editor-shell .review-editor-toolbar {
+  background: transparent;
+}
+
+/* Keep the quick-review footer part of the composer panel instead of a darker strip. */
+.review-box .writer-body > .quick-review-toolbar {
+  background: transparent !important;
+}
+
+[data-theme="light"] .review-box .writer-content h2 span {
+  color: #5e6a72 !important;
+}
+
+[data-theme="light"] input::placeholder,
+[data-theme="light"] textarea::placeholder {
+  color: #66737b !important;
+  opacity: 1;
+}
+
+[data-theme="dark"] input::placeholder,
+[data-theme="dark"] textarea::placeholder {
+  color: #9aa4aa !important;
+  opacity: 1;
 }
 
 [data-theme="dark"] .review-dialog .edit-review-editor-shell .review-editor-toolbar label,
@@ -1095,6 +1120,11 @@ body.has-profile-page > div:has(> .settings-dialog) {
 [data-theme="light"] .settings-dialog .avatar-remove,
 [data-theme="light"] .settings-dialog .avatar-remove:hover:not(:disabled) {
   color: #b91c1c !important;
+}
+
+[data-theme="dark"] .settings-dialog .avatar-remove,
+[data-theme="dark"] .settings-dialog .avatar-remove:hover:not(:disabled) {
+  color: #fca5a5 !important;
 }
 
 /* Keep Kumo emphasis-button gradients deep enough for white labels and icons in both themes. */
